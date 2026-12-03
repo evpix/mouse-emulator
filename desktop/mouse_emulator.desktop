@@ -1,0 +1,16 @@
+[Desktop Entry]
+Encoding=UTF-8
+Version=0.9.4
+Type=Application
+Name=Mouse Emulator
+Comment=Эмулятор нажатий мыши с клавиатуры
+# Замените на фактический путь к вашему бинарнику.
+Exec=/home/USER/mouse-emulator/target/release/mouse-emulator
+RunHook=0
+StartupNotify=false
+Terminal=false
+Hidden=false
+# Замените на фактический путь к вашему бинарнику.
+Path=/home/USER/mouse-emulator/target/release/
+Icon=/home/USER/.config/mouse-emulator/icon.png
+
