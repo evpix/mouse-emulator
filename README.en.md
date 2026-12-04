@@ -2,7 +2,7 @@
 
 Mouse emulation from the keyboard for X11: **Win+1/2/3** press the mouse buttons, **Win+4** toggles a scroll mode driven by cursor movement. A background program with a system tray icon, written in Rust and requiring no native libraries.
 
-The goal is mouse click control from the keyboard: single clicks, holding a button, double clicks and scrolling without a physical mouse. Events are generated through the XTest extension at the X server level, so applications perceive them as coming from a real mouse (unlike application-level emulation).
+The goal is to control mouse clicks using the keyboard: single clicks, holding the button, double‑clicking, and scrolling (the mouse is needed only to control the cursor position). Events are generated via the XTest extension at the X‑server level, so applications perceive them as a real mouse (as opposed to emulation at the application level).
 
 ## Features
 
