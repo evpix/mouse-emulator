@@ -5,18 +5,18 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Ищем icon.png рядом с исполняемым файлом, затем в альтернативном
-/// хранилище иконок ~/.config/mouse-emulator/
+/// хранилище иконок ~/.local/share/icons/
 /// (тот же каталог, что и для scroll.png оверлея).
 pub fn load() -> Option<ksni::Icon> {
 	let mut paths: Vec<PathBuf> = Vec::new();
 	if let Ok(exe) = std::env::current_exe() {
 		if let Some(dir) = exe.parent() {
-			paths.push(dir.join("icon.png"));
+			paths.push(dir.join("mouse-emulator-icon.png"));
 		}
 	}
 	if let Ok(home) = std::env::var("HOME") {
 		let home = PathBuf::from(home);
-		paths.push(home.join(".config/mouse-emulator/icon.png"));
+		paths.push(home.join(".local/share/icons/mouse-emulator-icon.png"));
 	}
 	for path in paths {
 		match load_file(&path) {

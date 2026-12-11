@@ -1,4 +1,4 @@
-//! Оверлей: изображение scroll.png в точке привязки прокрутки.
+//! Оверлей: изображение mouse-emulator-scroll.png в точке привязки прокрутки.
 //! Override-redirect окно (мимо WM), пустая INPUT-форма делает окно
 //! «прозрачным» для кликов. Если PNG не найден, режим прокрутки работает,
 //! а при Win+4 на месте якоря рисуется текстовое предупреждение.
@@ -28,10 +28,10 @@ const ALPHA_CUTOFF: u8 = 8;
 /// рисуем горизонтальными полосами.
 const MAX_REQUEST_DATA: usize = 262_140;
 
-/// Предупреждение «scroll.png не найден»: размер плашки и текст.
+/// Предупреждение «mouse-emulator-scroll.png не найден»: размер плашки и текст.
 const WARN_W: u16 = 440;
 const WARN_H: u16 = 48;
-const WARN_TEXT: &str = "scroll.png not found: ~/.config/mouse-emulator/ or near the binary";
+const WARN_TEXT: &str = "mouse-emulator-scroll.png not found: ~/.local/share/icons/ or near the binary";
 /// Шрифт «fixed» — встроен в X.Org, есть всегда.
 const WARN_FONT: &[u8] = b"fixed";
 /// Метрики «fixed» (6x13): ширина символа и подъём над базовой линией.
@@ -46,7 +46,7 @@ pub struct Overlay {
 	/// Свой colormap ARGB-визуала, если создавали (иначе None).
 	colormap: Option<Colormap>,
 	visible: bool,
-	/// None — scroll.png не найден: прокрутка работает как обычно,
+	/// None — mouse-emulator-scroll.png не найден: прокрутка работает как обычно,
 	/// а при Win+4 показывается предупреждение.
 	image: Option<ScrollImage>,
 	/// Ресурсы предупреждения (шрифт, GC, раскладка текста), если PNG нет.
@@ -65,7 +65,7 @@ struct ScrollImage {
 	mask: Vec<Rectangle>,
 }
 
-/// Текстовое предупреждение «scroll.png не найден».
+/// Текстовое предупреждение «mouse-emulator-scroll.png не найден».
 struct Warn {
 	window: Window,
 	gc: Gcontext,
@@ -126,7 +126,7 @@ impl Overlay {
 
 		let image = find_scroll_png().and_then(|path| load_scroll_image(&fmt, &path).ok());
 		if image.is_none() {
-			eprintln!("Оверлей: scroll.png не найден — при Win+4 будет показано предупреждение.");
+			eprintln!("Оверлей: mouse-emulator-scroll.png не найден — при Win+4 будет показано предупреждение.");
 		}
 		let (width, height) = match &image {
 			Some(img) => (img.width as i16, img.height as i16),
@@ -284,16 +284,16 @@ impl Overlay {
 	}
 }
 
-/// Ищем scroll.png рядом с исполняемым файлом, затем в ~/.config/.
+/// Ищем mouse-emulator-scroll.png рядом с исполняемым файлом, затем в ~/.local/share/icons/.
 fn find_scroll_png() -> Option<PathBuf> {
 	let mut paths: Vec<PathBuf> = Vec::new();
 	if let Ok(exe) = std::env::current_exe() {
 		if let Some(dir) = exe.parent() {
-			paths.push(dir.join("scroll.png"));
+			paths.push(dir.join("mouse-emulator-scroll.png"));
 		}
 	}
 	if let Ok(home) = std::env::var("HOME") {
-		paths.push(PathBuf::from(&home).join(".config/mouse-emulator/scroll.png"));
+		paths.push(PathBuf::from(&home).join(".local/share/icons/mouse-emulator-scroll.png"));
 	}
 	for path in paths {
 		if path.is_file() {
