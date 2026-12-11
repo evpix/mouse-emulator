@@ -1,0 +1,14 @@
+[Desktop Entry]
+Encoding=UTF-8
+Type=Application
+Name=Mouse Emulator
+GenericName=Mouse Emulator
+Comment=Эмулятор нажатий мыши с клавиатуры
+Exec=mouse-emulator
+TryExec=mouse-emulator
+Icon=mouse-emulator-icon
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=mouse;emulator;x11;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
