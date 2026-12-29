@@ -17,7 +17,6 @@ const MAX_CLICKS_PER_SEC: f64 = 60.0;
 #[derive(Default)]
 pub struct ScrollState {
 	active: bool,
-	key_down: bool,
 	anchor_y: i16,
 	acc: f64,
 }
@@ -31,13 +30,10 @@ impl ScrollState {
 		self.active
 	}
 
-	/// Нажатие Win+4 переключает режим. Дубликаты из двух каналов
-	/// (XGrabKey + XI2 raw) гасятся флагом key_down.
+	/// Нажатие Win+4 переключает режим. Подавление дубликатов (два канала
+	/// XGrabKey + XI2 raw и автоповтор) ведёт главный цикл — scroll_key_down;
+	/// где включение разрешено, решает guard.rs, выключение — всегда.
 	pub fn on_press(&mut self, conn: &RustConnection, root: Window, overlay: &mut Overlay) {
-		if self.key_down {
-			return;
-		}
-		self.key_down = true;
 		if self.active {
 			self.stop(overlay);
 			return;
@@ -48,10 +44,6 @@ impl ScrollState {
 			self.active = true;
 			overlay.show(p.root_x, p.root_y);
 		}
-	}
-
-	pub fn on_release(&mut self) {
-		self.key_down = false;
 	}
 
 	pub fn stop(&mut self, overlay: &mut Overlay) {

@@ -2,11 +2,15 @@
 //! Override-redirect окно (мимо WM), пустая INPUT-форма делает окно
 //! «прозрачным» для кликов. Если PNG не найден, режим прокрутки работает,
 //! а при Win+4 на месте якоря рисуется текстовое предупреждение.
+//!
+//! Здесь же — плашка «режим прокрутки недоступен» (guard.rs запрещает
+//! включение): коротко всплывает у курсора и гаснет по таймеру.
 
 use std::error::Error;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
@@ -16,6 +20,8 @@ use x11rb::protocol::xproto::{
 	ImageOrder, Rectangle, Screen, StackMode, VisualClass, Visualtype, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+
+use crate::guard::Deny;
 
 /// Радиус зоны прокрутки (без учёта PNG). Используется scroll.rs
 /// для мёртвой зоны: дальше радиуса начинается прокрутка.
@@ -39,8 +45,30 @@ const GLYPH_W: i16 = 6;
 const ASCENT: i16 = 11;
 const DESCENT: i16 = 2;
 
+/// Сколько висит плашка «режим прокрутки недоступен».
+const NOTIFY_MS: u64 = 1800;
+/// Её размеры: высота и отступ текста от краёв.
+const NOTIFY_H: u16 = 48;
+const NOTIFY_PAD: i16 = 24;
+/// Шрифт плашки: вариант с кодировкой ISO10646 рисует кириллицу;
+/// обычный «fixed» (Latin-1) — только латиницу, тогда тексты английские.
+const NOTIFY_FONT_UNI: &[u8] = b"-*-fixed-medium-r-*-*-*-*-*-*-*-*-*-iso10646-1";
+const NOTIFY_FONT: &[u8] = b"fixed";
+/// Тексты плашки — по одному на причину [Deny].
+const NOTIFY_RU: [&str; Deny::COUNT] = [
+	"Режим прокрутки недоступен: это не окно программы",
+	"Режим прокрутки недоступен: здесь нечего прокручивать",
+];
+const NOTIFY_EN: [&str; Deny::COUNT] = [
+	"Scroll mode unavailable: not an application window",
+	"Scroll mode unavailable: no scrolling in this window",
+];
+
 pub struct Overlay {
 	conn: Arc<RustConnection>,
+	root: Window,
+	/// Ширина экрана: не дать плашке уведомления выйти за экран.
+	screen_width: u16,
 	window: Window,
 	gc: Gcontext,
 	/// Свой colormap ARGB-визуала, если создавали (иначе None).
@@ -51,6 +79,12 @@ pub struct Overlay {
 	image: Option<ScrollImage>,
 	/// Ресурсы предупреждения (шрифт, GC, раскладка текста), если PNG нет.
 	warn: Option<Warn>,
+	/// Плашка «режим прокрутки недоступен» (None — нет шрифта).
+	notify: Option<Notify>,
+	/// Какая причина сейчас показана (индекс в notify.plates).
+	notify_shown: usize,
+	/// До какого момента плашка висит (None — скрыта).
+	notify_until: Option<Instant>,
 	width: i16,
 	height: i16,
 }
@@ -76,6 +110,49 @@ struct Warn {
 	bg: u32,
 	fg: u32,
 	border: u32,
+}
+
+/// Плашка «режим прокрутки недоступен»: фон, рамка и текст (шрифт fixed);
+/// показывается у курсора на NOTIFY_MS. Тексты — по числу причин [Deny].
+struct Notify {
+	window: Window,
+	gc: Gcontext,
+	font: Font,
+	/// Готовые тексты: UTF-16 под image_text16 + отступ слева.
+	plates: Vec<(Vec<Char2b>, i16)>,
+	y: i16,
+	width: i16,
+	height: i16,
+	bg: u32,
+	fg: u32,
+	border: u32,
+}
+
+impl Notify {
+	fn draw(&self, reason: usize, conn: &RustConnection) {
+		let Some((text, x)) = &self.plates.get(reason) else {
+			return;
+		};
+		let full = Rectangle {
+			x: 0,
+			y: 0,
+			width: self.width as u16,
+			height: self.height as u16,
+		};
+		let inner = Rectangle {
+			x: 1,
+			y: 1,
+			width: self.width as u16 - 2,
+			height: self.height as u16 - 2,
+		};
+		let _ = conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.bg));
+		let _ = conn.poly_fill_rectangle(self.window, self.gc, &[full]);
+		let _ = conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.border));
+		let _ = conn.poly_rectangle(self.window, self.gc, &[inner]);
+		let _ = conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.fg));
+		let _ = conn.image_text16(self.window, self.gc, *x, self.y, text);
+		let _ = conn.flush();
+	}
 }
 
 impl Warn {
@@ -203,14 +280,27 @@ impl Overlay {
 		let gc = conn.generate_id()?;
 		conn.create_gc(gc, window, &CreateGCAux::new().line_width(2))?;
 
+		// Плашка «режим прокрутки недоступен» (guard.rs). Нет шрифта —
+		// предупреждение просто не показывается, режим всё равно не включится.
+		let notify =
+			build_notify(&conn, root, visual.visual_id, depth, colormap.unwrap_or(screen.default_colormap), &fmt).ok();
+		if notify.is_none() {
+			eprintln!("Оверлей: шрифт fixed недоступен — уведомление о запрете прокрутки не показывается.");
+		}
+
 		Ok(Self {
 			conn,
+			root,
+			screen_width: screen.width_in_pixels,
 			window,
 			gc,
 			colormap,
 			visible: false,
 			image,
 			warn,
+			notify,
+			notify_shown: 0,
+			notify_until: None,
 			width,
 			height,
 		})
@@ -236,7 +326,60 @@ impl Overlay {
 		}
 	}
 
+	/// Показать у курсора плашку «режим прокрутки недоступен» на NOTIFY_MS.
+	pub fn notify(&mut self, deny: Deny) {
+		let Some(notify) = &self.notify else {
+			return;
+		};
+		let reply = self
+			.conn
+			.query_pointer(self.root)
+			.ok()
+			.and_then(|cookie| cookie.reply().ok());
+		// Плашка — над курсором (не перекрывать то, куда он смотрит),
+		// у верхнего края экрана — под ним; за боковые не выходим.
+		let (x, y) = match reply {
+			Some(p) => (i32::from(p.root_x), i32::from(p.root_y)),
+			None => (i32::from(self.screen_width) / 2, 0),
+		};
+		let nx = (x - notify.width as i32 / 2)
+			.clamp(0, i32::from(self.screen_width.saturating_sub(notify.width as u16)));
+		let ny = if y - notify.height as i32 - 12 >= 0 {
+			y - notify.height as i32 - 12
+		} else {
+			y + 20
+		};
+		let aux = ConfigureWindowAux::new().x(nx).y(ny).stack_mode(StackMode::ABOVE);
+		let _ = self.conn.configure_window(notify.window, &aux);
+		let _ = self.conn.map_window(notify.window);
+		self.notify_shown = deny as usize;
+		notify.draw(self.notify_shown, &self.conn);
+		self.notify_until = Some(Instant::now() + Duration::from_millis(NOTIFY_MS));
+	}
+
+	/// Висит ли сейчас плашка уведомления (для таймера главного цикла).
+	pub fn notify_visible(&self) -> bool {
+		self.notify_until.is_some()
+	}
+
+	/// Погасить плашку, когда NOTIFY_MS вышло (вызывается по тику цикла).
+	pub fn notify_tick(&mut self) {
+		if let Some(until) = self.notify_until {
+			if Instant::now() >= until {
+				self.notify_until = None;
+				if let Some(notify) = &self.notify {
+					let _ = self.conn.unmap_window(notify.window);
+					let _ = self.conn.flush();
+				}
+			}
+		}
+	}
+
 	pub fn redraw(&self) {
+		// Плашка уведомления может висеть и без якоря прокрутки.
+		if let (Some(notify), Some(_)) = (&self.notify, self.notify_until) {
+			notify.draw(self.notify_shown, &self.conn);
+		}
 		if !self.visible {
 			return;
 		}
@@ -276,6 +419,11 @@ impl Overlay {
 		if let Some(w) = &self.warn {
 			let _ = self.conn.free_gc(w.gc);
 			let _ = self.conn.close_font(w.font);
+		}
+		if let Some(n) = &self.notify {
+			let _ = self.conn.destroy_window(n.window);
+			let _ = self.conn.free_gc(n.gc);
+			let _ = self.conn.close_font(n.font);
 		}
 		if let Some(cmap) = self.colormap {
 			let _ = self.conn.free_colormap(cmap);
@@ -339,6 +487,100 @@ fn build_warning(
 		text,
 		x,
 		y,
+		bg: fmt.pixel(0, 0, 0, 255),
+		fg: fmt.pixel(255, 255, 255, 255),
+		border: fmt.pixel(255, 0, 0, 255),
+	})
+}
+
+/// Окно плашки «режим прокрутки недоступен»: шрифт (iso10646-вариант
+/// «fixed» рисует кириллицу, обычный — латиницу), пустая INPUT-форма
+/// (клики проходят сквозь) и GC с готовыми текстами для всех причин [Deny].
+fn build_notify(
+	conn: &RustConnection,
+	root: Window,
+	visual_id: u32,
+	depth: u8,
+	colormap: Colormap,
+	fmt: &PixelFormat,
+) -> Result<Notify, Box<dyn Error>> {
+	let font_uni = conn.generate_id()?;
+	let unicode = conn.open_font(font_uni, NOTIFY_FONT_UNI)?.check().is_ok();
+	let (font, texts) = if unicode {
+		(font_uni, &NOTIFY_RU)
+	} else {
+		let font = conn.generate_id()?;
+		conn.open_font(font, NOTIFY_FONT)?.check()?;
+		(font, &NOTIFY_EN)
+	};
+	// Тексты → UTF-16 для image_text16; ширина плашки — по самому длинному.
+	let mut width = NOTIFY_PAD;
+	let plates = texts
+		.iter()
+		.map(|text| {
+			let chars: Vec<Char2b> = text
+				.encode_utf16()
+				.map(|u| Char2b {
+					byte1: (u >> 8) as u8,
+					byte2: u as u8,
+				})
+				.collect();
+			width = width.max(NOTIFY_PAD + GLYPH_W * chars.len() as i16);
+			(chars, NOTIFY_PAD / 2)
+		})
+		.collect();
+	let height = NOTIFY_H;
+	let window = conn.generate_id()?;
+	let aux = CreateWindowAux::new()
+		.override_redirect(1)
+		.background_pixel(if fmt.argb { 0 } else { fmt.pixel(0, 0, 0, 255) })
+		.border_pixel(0) // обязателен, когда depth окна ≠ depth родителя
+		.colormap(colormap)
+		.event_mask(EventMask::EXPOSURE);
+	conn.create_window(
+		depth,
+		window,
+		root,
+		0,
+		0,
+		width as u16,
+		height,
+		0,
+		WindowClass::INPUT_OUTPUT,
+		visual_id,
+		&aux,
+	)?;
+	// Пустая INPUT-форма: клики проходят сквозь плашку.
+	shape::rectangles(
+		conn,
+		SO::SET,
+		SK::INPUT,
+		ClipOrdering::UNSORTED,
+		window,
+		0,
+		0,
+		&[],
+	)?;
+	let gc = conn.generate_id()?;
+	conn.create_gc(
+		gc,
+		window,
+		&CreateGCAux::new()
+			.font(font)
+			.foreground(fmt.pixel(255, 255, 255, 255))
+			.background(fmt.pixel(0, 0, 0, 255))
+			.line_width(2),
+	)?
+	.check()?;
+	let y = (NOTIFY_H as i16 - ASCENT - DESCENT) / 2 + ASCENT;
+	Ok(Notify {
+		window,
+		gc,
+		font,
+		plates,
+		y,
+		width,
+		height: height as i16,
 		bg: fmt.pixel(0, 0, 0, 255),
 		fg: fmt.pixel(255, 255, 255, 255),
 		border: fmt.pixel(255, 0, 0, 255),

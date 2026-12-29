@@ -1,6 +1,12 @@
 //! Win+1/2/3 → кнопки мыши, Win+4 → режим прокрутки в X.org.
 //! Фоновая программа с иконкой в трее (единственный пункт — «Выключить»).
+//!
+//! Win+4 включается только над окном запущенной программы, в котором
+//! есть прокрутка (проверяет guard.rs через X11 и accessibility-шину),
+//! иначе — короткое уведомление у курсора.
 
+mod a11y;
+mod guard;
 mod icon;
 mod logic;
 mod mouse;
@@ -24,6 +30,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::CURRENT_TIME;
 
+use guard::Guard;
 use logic::Logic;
 use mouse::{fake_key, is_own_echo, Button, ModState, Mouse};
 use overlay::Overlay;
@@ -74,15 +81,20 @@ fn main() -> Result<(), Box<dyn Error>> {
 		})?;
 	}
 
-	eprintln!("Win+1 — ЛКМ, Win+2 — СКМ, Win+3 — ПКМ, Win+4 — режим прокрутки. Выход: меню трея или Ctrl+C.");
+	eprintln!("Win+1 — ЛКМ, Win+2 — СКМ, Win+3 — ПКМ, Win+4 — режим прокрутки (только над окном с прокруткой). Выход: меню трея или Ctrl+C.");
 
 	let mut logic = Logic::new();
 	let mut scroll = ScrollState::new();
 	let mut overlay = Overlay::new(ctx.conn.clone(), ctx.root)?;
+	let mut guard = Guard::new(ctx.conn.clone(), ctx.root);
+	// Зажата ли сейчас Win+4: гасит дубликаты двух каналов (XGrabKey +
+	// XI2 raw) и автоповтор — на одно нажатие одно действие.
+	let mut scroll_key_down = false;
 
 	loop {
-		// В режиме прокрутки опрашиваем курсор по таймеру, иначе ждём события.
-		let event = if scroll.is_active() {
+		// По таймеру опрашиваем курсор (режим прокрутки) и гасим плашку
+		// уведомления; иначе просто ждём события.
+		let event = if scroll.is_active() || overlay.notify_visible() {
 			match rx.recv_timeout(TICK) {
 				Ok(event) => Some(event),
 				Err(RecvTimeoutError::Timeout) => None,
@@ -97,11 +109,28 @@ fn main() -> Result<(), Box<dyn Error>> {
 		match event {
 			Some(AppEvent::KeyPress(button)) => logic.on_key_press(button, &mouse),
 			Some(AppEvent::KeyRelease(button)) => logic.on_key_release(button, &mouse),
-			Some(AppEvent::ScrollPress) => scroll.on_press(&ctx.conn, ctx.root, &mut overlay),
-			Some(AppEvent::ScrollRelease) => scroll.on_release(),
+			Some(AppEvent::ScrollPress) => {
+				if !scroll_key_down {
+					scroll_key_down = true;
+					if scroll.is_active() {
+						// Выключение разрешено всегда — иначе из режима не выйти.
+						scroll.on_press(&ctx.conn, ctx.root, &mut overlay);
+					} else {
+						// Включение — только там, где есть что прокручивать.
+						match guard.check_scroll() {
+							Ok(()) => scroll.on_press(&ctx.conn, ctx.root, &mut overlay),
+							Err(deny) => overlay.notify(deny),
+						}
+					}
+				}
+			}
+			Some(AppEvent::ScrollRelease) => scroll_key_down = false,
 			Some(AppEvent::Expose) => overlay.redraw(),
 			Some(AppEvent::Quit) | Some(AppEvent::XDisconnected) => break,
-			None => scroll.tick(&ctx.conn, ctx.root, &mouse),
+			None => {
+				scroll.tick(&ctx.conn, ctx.root, &mouse);
+				overlay.notify_tick();
+			}
 		}
 	}
 
