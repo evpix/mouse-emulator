@@ -4,10 +4,11 @@
 //! (плашкой занимается overlay.rs).
 //!
 //! Две независимые проверки:
-//! 1. Окно приложения — чистый X11: от окна под курсором поднимаемся
-//!    до клиентского окна (у него есть ICCCM-свойство WM_STATE), затем
-//!    смотрим _NET_WM_WINDOW_TYPE: рабочий стол, панели, меню, всплывашки
-//!    — это не окна приложений.
+//! 1. Окно приложения — чистый X11: от окна под курсором находим
+//!    клиентское окно (у него есть ICCCM-свойство WM_STATE; учитываем
+//!    reparenting-менеджеры, заворачивающие клиента в свою «раму»),
+//!    затем смотрим _NET_WM_WINDOW_TYPE: рабочий стол, панели, меню,
+//!    всплывашки — это не окна приложений.
 //! 2. Прокрутка — accessibility-шиина AT-SPI (D-Bus): приложение само
 //!    сообщает о своих областях прокрутки. Шина недоступна или окно в ней
 //!    не нашлось — включение не блокируем: ложный запрет хуже.
@@ -111,27 +112,54 @@ impl Guard {
 			.ok()?
 			.reply()
 			.ok()?;
-		let mut window = reply.child;
+		let window = reply.child;
 		if window == 0 || window == self.root {
 			return None; // курсор на рабочем столе
 		}
-		// Поднимаемся до клиентского окна: по ICCCM только у него есть
-		// WM_STATE. Рамки reparenting-менеджеров, попапы и всплывашки
-		// его не имеют, и проверка их отсекает.
+		// По ICCCM свойство WM_STATE есть только у клиентского окна — им и
+		// опознаём «окно программы». Само окно под курсором может оказаться
+		// клиентом (WM без reparenting, окна с CSD) — тогда всё просто.
+		if self.has_wm_state(window) {
+			return Some(window);
+		}
+		// Reparenting-менеджеры (xfwm4, metacity, kwin и почти все классические
+		// WM) заворачивают клиент в свою «раму»: рама — потомок root, клиент —
+		// её РЕБЁНОК, поэтому вверх по дереву от рамы до клиента не дойти.
+		// Сначала поднимаемся до прямого потомка root (клиент или рама)…
+		let mut top = window;
 		for _ in 0..32 {
-			if window == 0 || window == self.root {
-				return None;
-			}
-			if self.has_wm_state(window) {
-				return Some(window);
-			}
-			window = self
+			let tree = self
 				.conn
-				.query_tree(window)
+				.query_tree(top)
 				.ok()?
 				.reply()
-				.ok()?
-				.parent;
+				.ok()?;
+			if tree.parent == 0 || tree.parent == self.root {
+				break;
+			}
+			top = tree.parent;
+			if self.has_wm_state(top) {
+				return Some(top); // по пути попалось само клиентское окно
+			}
+		}
+		if top == 0 || top == self.root {
+			return None;
+		}
+		if self.has_wm_state(top) {
+			return Some(top); // клиент без рамы (WM без reparenting)
+		}
+		// …и ищем WM_STATE среди детей рамы — именно так панели задач
+		// (libwnck) находят клиентское окно под рамой менеджера.
+		let tree = self
+			.conn
+			.query_tree(top)
+			.ok()?
+			.reply()
+			.ok()?;
+		for child in tree.children {
+			if self.has_wm_state(child) {
+				return Some(child);
+			}
 		}
 		None
 	}
@@ -161,15 +189,18 @@ impl Guard {
 		WinInfo { title, classes }
 	}
 
-	/// Заголовок окна: _NET_WM_NAME (UTF-8), иначе WM_NAME.
+	/// Заголовок окна: _NET_WM_NAME (UTF-8), иначе WM_NAME (COMPOUND_TEXT —
+	/// берём как байты). Читаем с запасом и срезаем хвостовые нули:
+	/// заголовки сравниваются с именами accessible, лишний байт ломал бы
+	/// совпадение.
 	fn title_of(&self, window: Window) -> Option<String> {
-		if let Some(reply) = self.property(window, self.net_wm_name, 64) {
+		if let Some(reply) = self.property(window, self.net_wm_name, 256) {
 			if !reply.value.is_empty() {
-				return Some(String::from_utf8_lossy(&reply.value).into_owned());
+				return Some(trim_text(&reply.value));
 			}
 		}
-		let reply = self.property(window, AtomEnum::WM_NAME, 64)?;
-		Some(String::from_utf8_lossy(&reply.value).into_owned())
+		let reply = self.property(window, AtomEnum::WM_NAME, 256)?;
+		Some(trim_text(&reply.value))
 	}
 
 	/// WM_CLASS: имя и класс программы (два слова через нулевой байт).
@@ -193,4 +224,11 @@ impl Guard {
 			.reply()
 			.ok()
 	}
+}
+
+/// Байты свойства → строка без хвостовых нулей (WM_NAME завершается NUL).
+fn trim_text(bytes: &[u8]) -> String {
+	String::from_utf8_lossy(bytes)
+		.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+		.to_owned()
 }
